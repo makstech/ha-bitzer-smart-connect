@@ -1,16 +1,27 @@
-"""REST client for Bitzer Smart Connect (reads via Bearer, writes via the www MVC form)."""
+"""REST client for Bitzer Smart Connect: reads and writes through the mobile app's API (Bearer)."""
 
 from __future__ import annotations
 
+import asyncio
 import json
 import logging
+import re
 import urllib.parse
+from decimal import Decimal, InvalidOperation
 
 import aiohttp
 
-from ..const import API_BASE, WWW_BASE
+from ..const import (
+    API_BASE,
+    KNOWN_PARAMETER_IDS,
+    WRITE_CONFIRM_TIMEOUT,
+    WRITE_HTTP_TIMEOUT,
+)
 from .auth import BitzerAuth, CannotConnect
-from .models import Boundary, Device, DeviceConfig
+from .models import Boundary, Device, DeviceConfig, Parameter
+
+_PARAM_ID_RE = re.compile(r"^_USER\.[A-Za-z0-9]+\.[A-Za-z0-9_]+$")
+_READ_CONCURRENCY = 4
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -20,6 +31,7 @@ class BitzerClient:
 
     def __init__(self, auth: BitzerAuth) -> None:
         self._auth = auth
+        self._write_lock = asyncio.Lock()
 
     @property
     def auth(self) -> BitzerAuth:
@@ -68,10 +80,46 @@ class BitzerClient:
         return list(by_id.values())
 
     async def async_get_config(self, device_id: int) -> DeviceConfig:
-        """One configuration snapshot: parameter schema + current values (www, Bearer-authed)."""
-        url = f"{WWW_BASE}/Configurations/AsJSON/?deviceId={device_id}&_=0"
-        data = await self._get_json(url, headers={"X-Requested-With": "XMLHttpRequest"})
-        return DeviceConfig.from_json(data or {})
+        """One configuration snapshot, read parameter by parameter through the mobile API.
+
+        The www ``Configurations/AsJSON`` page this used to read is gone since the platform moved
+        to Keycloak and a new web app; ``GoogleHome/get-device-parameter`` returns the same
+        per-parameter fields (actualValue, min/max, readOnly, displayFormt, groupId, ...).
+        """
+        device = await self._get_json(f"{API_BASE}/Device/GetDevice/{device_id}")
+        device = device if isinstance(device, dict) else {}
+        ids = list(dict.fromkeys([*_parameter_ids_in(device), *KNOWN_PARAMETER_IDS]))
+        gate = asyncio.Semaphore(_READ_CONCURRENCY)
+
+        async def read(pid: str) -> dict | None:
+            async with gate:
+                try:
+                    data = await self._get_parameter(device_id, pid)
+                except CannotConnect as err:
+                    _LOGGER.debug("parameter %s not readable: %s", pid, err)
+                    return None
+            return data if isinstance(data, dict) and data.get("id") else None
+
+        params: dict[str, Parameter] = {}
+        for data in await asyncio.gather(*(read(pid) for pid in ids)):
+            if data is not None:
+                group = data.get("groupId") or ""
+                param = Parameter.from_json(data, group, group)
+                params[param.id] = param
+        if not params:
+            raise CannotConnect(f"no parameters readable for device {device_id}")
+        return DeviceConfig(
+            device_id=device.get("deviceId") or device.get("id") or device_id,
+            product_id=device.get("productId"),
+            online=bool(device.get("online", False)),
+            parameters=params,
+        )
+
+    async def _get_parameter(self, device_id: int, parameter_id: str):
+        query = urllib.parse.urlencode({"parameterId": parameter_id})
+        return await self._get_json(
+            f"{API_BASE}/GoogleHome/get-device-parameter/{device_id}?{query}"
+        )
 
     async def async_get_status(self, device_id: int) -> bool:
         data = await self._get_json(f"{API_BASE}/devicedata/{device_id}/status")
@@ -84,46 +132,68 @@ class BitzerClient:
             return {}
         return data if isinstance(data, dict) else {}
 
-    # -- write (www MVC form: cookie session + antiforgery) ---------------------
+    # -- write (mobile API, confirmed by reading the value back) -----------------
 
     async def async_set_parameters(
         self, device_id: int, config: DeviceConfig, changes: dict[str, str]
     ) -> None:
-        """Write one or more parameters via Configurations/Save (read-modify-write).
+        """Write parameters one at a time through the mobile app's endpoint.
 
-        ``changes`` maps Parameter.id -> new string value. Every form field is sent blank
-        (``_T``) / ``-1`` (``_C``) meaning "no change", except the targeted parameters.
+        ``changes`` maps Parameter.id -> new string value. The endpoint can wait about a minute for
+        the gateway; an HTTP success is not proof the unit took the value, so each write is
+        confirmed by reading the parameter back. A timed-out write is never resubmitted.
         """
-        token = await self._auth.async_csrf_token(device_id)
-        body: dict[str, str] = {"btnSubmit": "", "hdnDeviceId": str(device_id)}
-        for param in config.parameters.values():
-            body[param.save_field()] = "-1" if param.is_combo else ""
-        for pid, value in changes.items():
+        for pid in changes:
             param = config.parameters.get(pid)
-            if param is None:
-                raise ValueError(f"unknown parameter {pid}")
-            body[param.save_field()] = str(value)
-        body["__RequestVerificationToken"] = token
+            if param is None or param.read_only:
+                raise ValueError(f"unknown or read-only parameter {pid}")
+        async with self._write_lock:
+            for pid, value in changes.items():
+                await self._write_parameter(device_id, pid, str(value))
+                config.parameters[pid].value = str(value)
 
-        headers = await self._auth.async_bearer_headers()
-        headers["Origin"] = WWW_BASE
-        headers["Referer"] = f"{WWW_BASE}/main/configurations/{device_id}"
-        status, resp_headers, text = await self._auth._raw(  # noqa: SLF001 - shared session
-            "POST",
-            f"{WWW_BASE}/Configurations/Save",
-            data=body,
-            headers=headers,
-        )
-        if status not in (200, 302):
-            # a lapsed www session yields a redirect to login; retry once fresh
-            self._auth.invalidate_www_session()
-            token = await self._auth.async_csrf_token(device_id)
-            body["__RequestVerificationToken"] = token
-            status, resp_headers, text = await self._auth._raw(  # noqa: SLF001
-                "POST", f"{WWW_BASE}/Configurations/Save", data=body, headers=headers
-            )
-        if status not in (200, 302):
-            raise CannotConnect(f"Save returned {status}")
+    async def _write_parameter(self, device_id: int, pid: str, value: str) -> None:
+        url = f"{API_BASE}/GoogleHome/update-device-parameter"
+        body = {"DeviceId": device_id, "ParameterId": pid, "Value": value}
+        for attempt in range(2):
+            headers = {**await self._auth.async_bearer_headers(), "Accept": "application/json"}
+            try:
+                async with self._auth.session.post(
+                    url,
+                    json=body,
+                    headers=headers,
+                    allow_redirects=False,
+                    timeout=aiohttp.ClientTimeout(total=WRITE_HTTP_TIMEOUT),
+                ) as resp:
+                    status = resp.status
+                    await resp.read()
+            except TimeoutError:
+                _LOGGER.debug("write of %s timed out; checking the reported value", pid)
+                break  # it may have reached the unit: never resubmit, check below
+            except aiohttp.ClientError as err:
+                raise CannotConnect(f"update-device-parameter: {err}") from err
+            if status == 401 and attempt == 0:
+                self._auth.invalidate_token()
+                continue
+            if status >= 300:
+                raise CannotConnect(f"update-device-parameter -> {status}")
+            break
+
+        loop = asyncio.get_running_loop()
+        deadline = loop.time() + WRITE_CONFIRM_TIMEOUT
+        reported = pending = None
+        while True:
+            data = await self._get_parameter(device_id, pid)
+            if isinstance(data, dict):
+                reported, pending = data.get("actualValue"), data.get("userValue")
+                if _same_value(reported, value):
+                    return
+            if loop.time() >= deadline:
+                raise CannotConnect(
+                    f"write of {pid}={value} not confirmed: unit reports {reported}, "
+                    f"pending {pending}"
+                )
+            await asyncio.sleep(1)
 
     # -- low level --------------------------------------------------------------
 
@@ -151,3 +221,30 @@ class BitzerClient:
             return json.loads(text) if text else None
         except ValueError as err:
             raise CannotConnect(f"{path}: bad JSON") from err
+
+
+def _parameter_ids_in(data: object) -> list[str]:
+    """Every ``_USER.Group.Name`` parameter id mentioned anywhere in a JSON document."""
+    found: list[str] = []
+    stack = [data]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, dict):
+            stack.extend(item.values())
+        elif isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, str) and _PARAM_ID_RE.match(item):
+            found.append(item)
+    return found
+
+
+def _same_value(actual: object, expected: str) -> bool:
+    if actual is None:
+        return False
+    if str(actual) == expected:
+        return True
+    try:
+        a, b = Decimal(str(actual)), Decimal(expected)
+    except InvalidOperation:
+        return False
+    return a.is_finite() and b.is_finite() and a == b

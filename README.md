@@ -14,7 +14,7 @@ Bring your <b>Ensy InoVent</b> heat-recovery ventilation — and other <b>Bitzer
 <a href="LICENSE"><img src="https://img.shields.io/badge/License-MIT-green.svg" alt="License: MIT"></a>
 </p>
 
-> ℹ️ **Unofficial** — an independent, community integration, not affiliated with or endorsed by BITZER, Lodam, or Ensy. It works by replaying the same calls the vendor's web app makes — a reverse-engineered client, not a documented API — so it can break if the platform changes. Use at your own risk.
+> ℹ️ **Unofficial** — an independent, community integration, not affiliated with or endorsed by BITZER, Lodam, or Ensy. It works by replaying the same calls the vendor's apps make — a reverse-engineered client, not a documented API — so it can break if the platform changes. Use at your own risk.
 
 Sign in with your existing Bitzer Smart Connect account and your ventilation unit shows up in Home Assistant with live, native entities — ready for dashboards, history, and automations.
 
@@ -68,15 +68,15 @@ Pull requests with new device profiles are very welcome. 🙌
 
 ## 🔧 How it works
 
-- **Sign-in** replays the mobile app's own login with your email and password to get the API session, so accounts without web access work too.
+- **Sign-in** replays the mobile app's own login (the platform's Keycloak realm) with your email and password to get the API session, so accounts without web access work too.
 - **Live updates** arrive over the platform's SignalR WebSocket — whether the change came from you, another app, or the unit itself — within a few seconds.
-- **Background refresh** re-reads the full parameter set on a gentle interval as a safety net, even while the live connection is healthy.
-- **Commands** are a single batched write to the same endpoint the web app uses, confirmed when the cloud echoes the change back.
+- **Background refresh** re-reads the parameters through the mobile app's API, one at a time, on a gentle interval as a safety net, even while the live connection is healthy.
+- **Commands** are written one parameter at a time through the same endpoint the mobile app uses, and confirmed by reading the value back.
 
 ## ⚠️ Limitations & privacy
 
 - **Cloud-dependent** — there's no local/offline mode; if the cloud is unreachable, so is this.
-- **Unofficial API** — reverse-engineered from the web app, not a published one; it can change without notice.
+- **Unofficial API** — reverse-engineered from the vendor's apps, not a published one; it can change without notice.
 - **Your login is stored** encrypted by Home Assistant and sent only to `bitzersmartconnect.com`.
 - **Command lag** — expect a few seconds (~3–8s) before a change takes effect; the cloud confirms it.
 - **Your own account and devices** — please don't use it to manage others' equipment or hammer the servers.

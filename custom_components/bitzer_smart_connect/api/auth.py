@@ -1,6 +1,7 @@
 """Headless OIDC login for Bitzer Smart Connect.
 
-Signs in as the mobile app's client (authorization code + PKCE, renewed by refresh token); yields its
+Signs in as the mobile app's client against the Keycloak realm (authorization code + PKCE, renewed
+by refresh token); yields its
 bearer access token plus the www app's cookie session (silent authorization_code flow).
 """
 
@@ -16,16 +17,20 @@ import logging
 import re
 import secrets
 import urllib.parse
+from dataclasses import dataclass, field
 from datetime import datetime, timedelta, timezone
+from html.parser import HTMLParser
 
 import aiohttp
 
 from ..const import (
     HTTP_TIMEOUT,
     LOGIN_BASE,
+    OIDC_AUTHORIZE_URL,
     OIDC_CLIENT_ID,
     OIDC_REDIRECT_URI,
     OIDC_SCOPE,
+    OIDC_TOKEN_URL,
     WWW_BASE,
 )
 from .models import Token
@@ -102,7 +107,8 @@ class BitzerAuth:
         if self._token is None:
             return None
         claims = _jwt_claims(self._token.id_token) or _jwt_claims(self._token.access_token)
-        return claims.get("sub") or claims.get("userid") or claims.get("user_id")
+        # Keycloak's ``sub`` is its own UUID; a mapped platform user id, when present, wins.
+        return claims.get("userid") or claims.get("user_id") or claims.get("sub")
 
     async def async_ensure_www_session(self) -> None:
         """Establish the ``www`` MVC cookie session (needed for Configurations/Save)."""
@@ -150,7 +156,7 @@ class BitzerAuth:
                 "code_challenge_method": "S256",
             }
         )
-        url = f"{LOGIN_BASE}/connect/authorize?{q}"
+        url = f"{OIDC_AUTHORIZE_URL}?{q}"
         submitted = False
         for _ in range(12):
             if url.startswith(OIDC_REDIRECT_URI):
@@ -166,42 +172,68 @@ class BitzerAuth:
                     raise CannotConnect("authorization code rejected")
                 return self._token
             status, headers, body = await self._raw("GET", url)
-            if status == 200 and _is_login_page(url) and not submitted:
-                loc = await self._submit_credentials(url, body)
+            form = _login_form(url, body) if status == 200 and not submitted else None
+            if form is not None:
+                loc, _ = await self._submit_credentials(url, form)
                 submitted = True
             else:
                 loc = headers.get("Location", "")
             if not loc:
-                raise CannotConnect(f"unexpected authorize response {status}")
+                raise CannotConnect(
+                    f"unexpected authorize response {status} at {urllib.parse.urlsplit(url).path}"
+                )
             url = _abs(url, loc)
         raise CannotConnect("authorize did not resolve to a code")
 
-    async def _submit_credentials(self, login_url: str, html: str) -> str:
-        """POST the login form; returns the redirect that continues the flow."""
-        form = _scrape_login_form(html)
-        m = _TOKEN_RE.search(html)
-        if not m:
-            raise CannotConnect("login form has no antiforgery token")
-        form["__RequestVerificationToken"] = form.get("__RequestVerificationToken") or m.group(1)
-        form["Username"] = self._username
-        form["Password"] = self._password
-        form["RememberLogin"] = "true"
-        off_min, off_enc = _tz_fields()
-        form["ClientTimezoneOffsetMinutes"] = off_min
-        form["ClientTimeZoneOffset"] = off_enc
+    async def _submit_credentials(
+        self, page_url: str, form: _Form, *, allow_form_post: bool = False
+    ) -> tuple[str, str]:
+        """POST the IdP's login form; returns ``(redirect, page)`` that continues the flow.
+
+        ``page`` is set (and ``redirect`` empty) only when ``allow_form_post`` and the IdP answered
+        with a response_mode=form_post page for the www app (Keycloak does this right after login).
+
+        Works for both the Keycloak form (username/password/rememberMe, posted to a separate
+        login-actions URL) and the legacy IdentityServer form (Username/Password/RememberLogin
+        plus antiforgery and time-zone fields, posted back to the page itself).
+        """
+        data = form.fields()
+        data[form.username_field or "username"] = self._username
+        data[form.password_field] = self._password
+        if "rememberMe" in form.checkboxes:
+            data["rememberMe"] = "on"
+        if "RememberLogin" in form.checkboxes or "RememberLogin" in data:
+            data["RememberLogin"] = "true"
+        if "ClientTimezoneOffsetMinutes" in data or "ClientTimeZoneOffset" in data:
+            off_min, off_enc = _tz_fields()
+            data["ClientTimezoneOffsetMinutes"] = off_min
+            data["ClientTimeZoneOffset"] = off_enc
 
         status, headers, body = await self._raw(
             "POST",
-            login_url,
-            data=form,
-            headers={"Origin": LOGIN_BASE, "Referer": login_url},
+            form.action,
+            data=data,
+            headers={"Origin": LOGIN_BASE, "Referer": page_url},
         )
-        if status not in _REDIRECT_CODES:
-            low = body.lower()
-            if "invalid" in low or ("password" in low and "error" in low):
-                raise InvalidAuth("credentials rejected")
-            raise CannotConnect(f"login POST returned {status}")
-        return headers.get("Location", "")
+        if status in _REDIRECT_CODES:
+            return headers.get("Location", ""), ""
+        if status == 200 and allow_form_post and _signin_form(form.action, body) is not None:
+            return "", body
+        if status == 200 and _login_form(form.action, body) is not None:
+            # the IdP re-rendered its login form: the credentials were not accepted
+            raise InvalidAuth("credentials rejected")
+        low = body.lower()
+        if "invalid" in low and "password" in low:
+            raise InvalidAuth("credentials rejected")
+        title = re.search(r"<title[^>]*>(.*?)</title>", body, re.S | re.I)
+        _LOGGER.warning(
+            "Bitzer login stopped at an unexpected page (HTTP %s, %r); sign in once at "
+            "%s in a browser to complete any pending account step",
+            status,
+            html_lib.unescape(title.group(1).strip()) if title else "",
+            WWW_BASE,
+        )
+        raise CannotConnect(f"login POST returned {status}")
 
     async def _refresh(self) -> bool:
         """Renew the token with the refresh token; False once the IdP no longer accepts it."""
@@ -215,7 +247,7 @@ class BitzerAuth:
     async def _token_grant(self, grant: dict[str, str]) -> bool:
         """Exchange a grant for tokens and store them; False when the IdP rejects the grant."""
         status, _, body = await self._raw(
-            "POST", f"{LOGIN_BASE}/connect/token", data={**grant, "client_id": OIDC_CLIENT_ID}
+            "POST", OIDC_TOKEN_URL, data={**grant, "client_id": OIDC_CLIENT_ID}
         )
         if status in (400, 401):
             return False
@@ -236,34 +268,36 @@ class BitzerAuth:
     # -- www code flow ----------------------------------------------------------
 
     async def _establish_www_session(self) -> None:
+        """Sign the www app in like a browser: its OIDC redirect, the IdP, then form_post back."""
         cur = f"{WWW_BASE}/Configurations?deviceId=0"
         resubmitted = False
+        page: str | None = None  # a page already in hand (from the login POST) instead of a GET
         for _ in range(12):
-            status, headers, body = await self._raw("GET", cur)
-            loc = headers.get("Location", "")
-            if status in _REDIRECT_CODES and loc:
-                cur = _abs(cur, loc)
-                continue
-            if status == 200 and _is_login_page(cur) and not resubmitted:
+            if page is None:
+                status, headers, body = await self._raw("GET", cur)
+                loc = headers.get("Location", "")
+                if status in _REDIRECT_CODES and loc:
+                    cur = _abs(cur, loc)
+                    continue
+            else:
+                status, body, page = 200, page, None
+            form = _login_form(cur, body) if status == 200 and not resubmitted else None
+            if form is not None:
                 # a refresh-token grant renews the bearer but not the IdP's SSO cookie
-                cur = _abs(cur, await self._submit_credentials(cur, body))
+                loc, page = await self._submit_credentials(cur, form, allow_form_post=True)
                 resubmitted = True
+                cur = _abs(form.action, loc) if loc else form.action
+                if loc:
+                    page = None
                 continue
-            if status == 200:
-                fm = re.search(
-                    r'<form\b[^>]*action=["\']([^"\']+)["\'][^>]*>(.*?)</form>',
-                    body,
-                    re.S | re.I,
-                )
-                if fm and "signin-oidc" in fm.group(1):
-                    action = _abs(cur, fm.group(1))
-                    status, headers, _ = await self._raw(
-                        "POST", action, data=_form_inputs(fm.group(2))
-                    )
-                    loc = headers.get("Location", "")
-                    if loc:
-                        cur = _abs(action, loc)
-                        continue
+            signin = _signin_form(cur, body) if status == 200 else None
+            if signin is not None:
+                action, data = signin
+                status, headers, _ = await self._raw("POST", action, data=data)
+                loc = headers.get("Location", "")
+                if loc:
+                    cur = _abs(action, loc)
+                    continue
             return
 
     # -- low-level --------------------------------------------------------------
@@ -297,11 +331,92 @@ def _abs(current: str, loc: str) -> str:
     return loc if loc.startswith("http") else urllib.parse.urljoin(current, loc)
 
 
-def _scrape_login_form(html: str) -> dict[str, str]:
-    """Return all inputs of the login form (the <form> containing Password), HTML-unescaped."""
-    forms = re.findall(r"<form\b[^>]*>(.*?)</form>", html, re.S | re.I)
-    form_html = next((f for f in forms if 'name="Password"' in f), html)
-    return _form_inputs(form_html)
+@dataclass
+class _Form:
+    """One <form> on a page: where it posts and what it carries."""
+
+    action: str
+    inputs: dict[str, str] = field(default_factory=dict)  # name -> value, excluding checkboxes
+    types: dict[str, str] = field(default_factory=dict)  # name -> input type
+    checkboxes: set[str] = field(default_factory=set)
+    password_field: str | None = None
+
+    def fields(self) -> dict[str, str]:
+        return dict(self.inputs)
+
+    @property
+    def username_field(self) -> str | None:
+        """The account field: by its usual names first, else the first visible text input."""
+        for name in self.types:
+            if name.lower() in ("username", "email") and name != self.password_field:
+                return name
+        for name, kind in self.types.items():
+            if (
+                kind in ("", "text", "email")
+                and name != self.password_field
+                and not name.startswith("__")  # framework fields such as __RequestVerificationToken
+                and not self.inputs.get(name)  # the account field is rendered empty
+            ):
+                return name
+        # legacy IdentityServer page as seen by the tests: only Password is declared
+        return "Username" if self.password_field == "Password" else None
+
+
+class _FormParser(HTMLParser):
+    def __init__(self, page_url: str) -> None:
+        super().__init__(convert_charrefs=True)
+        self._page_url = page_url
+        self.forms: list[_Form] = []
+        self._cur: _Form | None = None
+
+    def handle_starttag(self, tag: str, attrs: list[tuple[str, str | None]]) -> None:
+        a = {k.lower(): (v or "") for k, v in attrs}
+        if tag == "form":
+            self._cur = _Form(action=_abs(self._page_url, a.get("action") or self._page_url))
+            self.forms.append(self._cur)
+        elif tag == "input" and self._cur is not None and a.get("name"):
+            name, kind = a["name"], a.get("type", "").lower()
+            self._cur.types[name] = kind
+            if kind == "checkbox":
+                self._cur.checkboxes.add(name)
+                return
+            self._cur.inputs[name] = a.get("value", "")
+            if kind == "password" or (not self._cur.password_field and name.lower() == "password"):
+                self._cur.password_field = name
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag == "form":
+            self._cur = None
+
+
+def _login_form(page_url: str, html: str) -> _Form | None:
+    """The IdP's login form on this page, if any.
+
+    Only a page served by the IdP, whose form also posts back to the IdP, counts: the credentials
+    must never be sent anywhere else. Covers Keycloak (``/realms/.../login-actions/authenticate``)
+    and the legacy IdentityServer page (``/Account/Login``).
+    """
+    if not page_url.startswith(f"{LOGIN_BASE}/") or not html:
+        return None
+    parser = _FormParser(page_url)
+    try:
+        parser.feed(html)
+        parser.close()
+    except Exception:  # noqa: BLE001 - malformed markup is simply "no login form"
+        return None
+    for form in parser.forms:
+        if form.password_field and form.action.startswith(f"{LOGIN_BASE}/"):
+            return form
+    return None
+
+
+def _signin_form(page_url: str, html: str) -> tuple[str, dict[str, str]] | None:
+    """The IdP's form_post hand-off to the www app: only ever posted to www's /signin-oidc."""
+    for m in re.finditer(r'<form\b[^>]*action=["\']([^"\']+)["\'][^>]*>(.*?)</form>', html or "", re.S | re.I):
+        action = _abs(page_url, html_lib.unescape(m.group(1)))
+        if action.startswith(f"{WWW_BASE}/signin-oidc"):
+            return action, _form_inputs(m.group(2))
+    return None
 
 
 def _form_inputs(form_html: str) -> dict[str, str]:
@@ -312,11 +427,6 @@ def _form_inputs(form_html: str) -> dict[str, str]:
         if nm:
             out[nm.group(1)] = html_lib.unescape(vl.group(1)) if vl else ""
     return out
-
-
-def _is_login_page(url: str) -> bool:
-    """The IdP's own login page: the only place the credentials may be posted."""
-    return url.startswith(f"{LOGIN_BASE}/") and "/account/login" in urllib.parse.urlsplit(url).path.lower()
 
 
 def _pkce_pair() -> tuple[str, str]:

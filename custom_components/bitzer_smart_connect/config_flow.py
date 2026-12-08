@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Mapping
+import logging
 from typing import Any
 
 import voluptuous as vol
@@ -33,6 +34,8 @@ from .const import (
 )
 from .coordinator import BitzerConfigEntry
 
+_LOGGER = logging.getLogger(__name__)
+
 USER_SCHEMA = vol.Schema(
     {vol.Required(CONF_USERNAME): str, vol.Required(CONF_PASSWORD): str}
 )
@@ -59,7 +62,8 @@ class BitzerConfigFlow(ConfigFlow, domain=DOMAIN):
                 self._devices = await BitzerClient(auth).async_get_user_devices()
             except InvalidAuth:
                 errors["base"] = "invalid_auth"
-            except CannotConnect:
+            except CannotConnect as err:
+                _LOGGER.warning("Bitzer sign-in failed: %s", err)
                 errors["base"] = "cannot_connect"
             else:
                 self._creds = dict(user_input)
@@ -84,7 +88,8 @@ class BitzerConfigFlow(ConfigFlow, domain=DOMAIN):
             )
             try:
                 config = await BitzerClient(self._auth).async_get_config(device_id)
-            except CannotConnect:
+            except CannotConnect as err:
+                _LOGGER.warning("Could not read Bitzer device %s configuration: %s", device_id, err)
                 config = None
             if config and config.parameters:
                 return await self._create_entry(device_id, name)
@@ -131,7 +136,8 @@ class BitzerConfigFlow(ConfigFlow, domain=DOMAIN):
                 await auth.async_login()
             except InvalidAuth:
                 errors["base"] = "invalid_auth"
-            except CannotConnect:
+            except CannotConnect as err:
+                _LOGGER.warning("Bitzer sign-in failed: %s", err)
                 errors["base"] = "cannot_connect"
             else:
                 return self.async_update_reload_and_abort(

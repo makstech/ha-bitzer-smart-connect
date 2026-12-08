@@ -12,7 +12,11 @@ API_BASE = "https://api.bitzersmartconnect.com/api"
 WWW_BASE = "https://www.bitzersmartconnect.com"
 SIGNALR_HUB = "https://api.bitzersmartconnect.com/signalr/deviceHub"
 
-# --- OIDC (IdentityServer) client used by the official mobile app: authorization code + PKCE ---
+# --- OIDC client used by the official mobile app: authorization code + PKCE ---
+# The IdP moved from IdentityServer (/connect/*) to Keycloak, realm "SmartConnect".
+OIDC_ISSUER = f"{LOGIN_BASE}/realms/SmartConnect"
+OIDC_AUTHORIZE_URL = f"{OIDC_ISSUER}/protocol/openid-connect/auth"
+OIDC_TOKEN_URL = f"{OIDC_ISSUER}/protocol/openid-connect/token"
 OIDC_CLIENT_ID = "Bitzer.Balder.Code"
 OIDC_REDIRECT_URI = "de.bitzer.balder:/oauth2redirect"
 OIDC_SCOPE = "webapi_scope openid offline_access profile email balder_scope"
@@ -46,6 +50,25 @@ DEVICE_OFFLINE_GRACE = 90  # seconds the device must stay offline before entitie
 POLL_FALLBACK_MIN = 5
 POLL_FALLBACK_MAX = 300
 WRITE_CONFIRM_TIMEOUT = 20  # seconds to await a hub echo after a write
+WRITE_HTTP_TIMEOUT = 75  # the parameter-write endpoint can wait ~60 s for the gateway's reply
+
+# Parameters read through the mobile API (the www Configurations/AsJSON page is gone). Any id the
+# device does not have is skipped; ids found in the Device/GetDevice response are added to these.
+KNOWN_PARAMETER_IDS = (
+    "_USER.Control.TempSet",
+    "_USER.Control.VentSet",
+    "_USER.Control.RunAct",
+    "_USER.Control.ModeAct",
+    "_USER.Program.Select",
+    "_USER.Program.Active",
+    "_USER.AirTemp.TempControl",
+    "_USER.Input.T1_Intake",
+    "_USER.Input.T7_Inlet",
+    "_USER.Input.T13_Return",
+    "_USER.Input.T14_Supply",
+    "_USER.AirQual.RH",
+    "_USER.AirQual.CO2",
+)
 
 MANUFACTURER = "Bitzer / Lodam"
 

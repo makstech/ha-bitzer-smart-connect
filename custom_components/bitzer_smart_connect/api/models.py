@@ -58,11 +58,10 @@ class Device:
 
 @dataclass(slots=True)
 class Parameter:
-    """A single device parameter from Configurations/AsJSON.
+    """A single device parameter, as ``GoogleHome/get-device-parameter`` returns it.
 
-    ``id`` looks like ``_USER.Control.VentSet``. The write form field for it is the id with dots
-    replaced by underscores plus a ``_T`` (value) or ``_C`` (combo/select, "-1" == unchanged)
-    suffix — see :meth:`save_field`.
+    ``id`` looks like ``_USER.Control.VentSet``. The fields are the same ones the retired www
+    ``Configurations/AsJSON`` page reported; :meth:`save_field` names its old write-form field.
     """
 
     id: str
@@ -128,7 +127,7 @@ class Parameter:
 
 @dataclass(slots=True)
 class DeviceConfig:
-    """A full device configuration snapshot (Configurations/AsJSON)."""
+    """A device configuration snapshot: its parameters plus product id and online state."""
 
     device_id: int
     product_id: str | None
